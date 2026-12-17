@@ -23,7 +23,6 @@ import scala.collection.mutable
 import scala.reflect.ClassTag
 
 import org.apache.spark.{QueryContext, SparkException, SparkIllegalArgumentException}
-import org.apache.spark.SparkException.internalError
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.{TypeCheckResult, TypeCoercion, UnresolvedAttribute, UnresolvedSeed}
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
@@ -31,6 +30,7 @@ import org.apache.spark.sql.catalyst.expressions.KnownNotContainsNull
 import org.apache.spark.sql.catalyst.expressions.codegen._
 import org.apache.spark.sql.catalyst.expressions.codegen.Block._
 import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
+import org.apache.spark.sql.catalyst.optimizer.NormalizeFloatingNumbers
 import org.apache.spark.sql.catalyst.trees.{BinaryLike, UnaryLike}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{
   ARRAYS_ZIP,
@@ -1793,6 +1793,12 @@ case class ArraysOverlap(left: Expression, right: Expression)
   @transient private lazy val ordering: Ordering[Any] =
     TypeUtils.getInterpretedOrdering(elementType)
 
+  @transient private lazy val normalizeElement: Any => Any = elementType match {
+    case FloatType => NormalizeFloatingNumbers.FLOAT_NORMALIZER
+    case DoubleType => NormalizeFloatingNumbers.DOUBLE_NORMALIZER
+    case _ => identity
+  }
+
   @transient private lazy val doEvaluation = if (TypeUtils.typeWithProperEquals(elementType)) {
     fastEval _
   } else {
@@ -1825,12 +1831,12 @@ case class ArraysOverlap(left: Expression, right: Expression)
         if (v == null) {
           hasNull = true
         } else {
-          smallestSet.add(v)
+          smallestSet.add(normalizeElement(v))
         })
       bigger.foreach(elementType, (_, v1) =>
         if (v1 == null) {
           hasNull = true
-        } else if (smallestSet.contains(v1)) {
+        } else if (smallestSet.contains(normalizeElement(v1))) {
           return true
         }
       )
@@ -1903,22 +1909,70 @@ case class ArraysOverlap(left: Expression, right: Expression)
     val i = ctx.freshName("i")
     val getFromSmaller = CodeGenerator.getValue(smaller, elementType, i)
     val getFromBigger = CodeGenerator.getValue(bigger, elementType, i)
+    val javaElementType = CodeGenerator.javaType(elementType)
     val javaElementClass = CodeGenerator.boxedType(elementType)
     val javaSet = classOf[java.util.HashSet[_]].getName
     val set = ctx.freshName("set")
+
+    def normalize(value: String): String = elementType match {
+      case DoubleType =>
+        s"""
+           |if (java.lang.Double.isNaN($value)) {
+           |  $value = java.lang.Double.NaN;
+           |} else if ($value == 0.0d) {
+           |  $value = 0.0d;
+           |}
+         """.stripMargin
+      case FloatType =>
+        s"""
+           |if (java.lang.Float.isNaN($value)) {
+           |  $value = java.lang.Float.NaN;
+           |} else if ($value == 0.0f) {
+           |  $value = 0.0f;
+           |}
+         """.stripMargin
+      case _ => ""
+    }
+
+    val smallerValue = ctx.freshName("smallerValue")
+    val addToSet = elementType match {
+      case FloatType | DoubleType =>
+        s"""
+           |$javaElementType $smallerValue = $getFromSmaller;
+           |${normalize(smallerValue)}
+           |$set.add($smallerValue);
+         """.stripMargin
+      case _ => s"$set.add($getFromSmaller);"
+    }
     val addToSetFromSmallerCode = nullSafeElementCodegen(
-      smaller, i, s"$set.add($getFromSmaller);", s"${ev.isNull} = true;")
+      smaller, i, addToSet, s"${ev.isNull} = true;")
     val setIsNullCode = if (nullable) s"${ev.isNull} = false;" else ""
+
+    val biggerValue = ctx.freshName("biggerValue")
+    val findInSet = elementType match {
+      case FloatType | DoubleType =>
+        s"""
+           |$javaElementType $biggerValue = $getFromBigger;
+           |${normalize(biggerValue)}
+           |if ($set.contains($biggerValue)) {
+           |  $setIsNullCode
+           |  ${ev.value} = true;
+           |  break;
+           |}
+         """.stripMargin
+      case _ =>
+        s"""
+           |if ($set.contains($getFromBigger)) {
+           |  $setIsNullCode
+           |  ${ev.value} = true;
+           |  break;
+           |}
+         """.stripMargin
+    }
     val elementIsInSetCode = nullSafeElementCodegen(
       bigger,
       i,
-      s"""
-         |if ($set.contains($getFromBigger)) {
-         |  $setIsNullCode
-         |  ${ev.value} = true;
-         |  break;
-         |}
-       """.stripMargin,
+      findInSet,
       s"${ev.isNull} = true;")
     s"""
        |$javaSet<$javaElementClass> $set = new $javaSet<$javaElementClass>();
@@ -3422,14 +3476,20 @@ object Sequence {
       }
       len.toInt
     } catch {
-      // We handle overflows in the previous try block by raising an appropriate exception.
+      // An overflow in the previous try block does not by itself mean the sequence is too long:
+      // `stop - start` can exceed the `Long` range while a large `step` still yields only a few
+      // elements. Recompute the length exactly and reject it only if it really cannot be
+      // allocated, otherwise return it.
       case _: ArithmeticException =>
         val safeLen =
           BigInt(1) + (BigInt(stop) - BigInt(start)) / BigInt(step)
         if (safeLen > ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH) {
           throw QueryExecutionErrors.createArrayWithElementsExceedLimitError(prettyName, safeLen)
         }
-        throw internalError("Unreachable code reached.")
+        // The check above bounds `safeLen` by `MAX_ROUNDED_ARRAY_LENGTH`, and the caller has
+        // already rejected boundaries whose step points the wrong way, so `safeLen` is positive
+        // and `toInt` is exact.
+        safeLen.toInt
       case e: Exception => throw e
     }
   }
@@ -4097,6 +4157,15 @@ trait ArraySetLike {
   @transient protected lazy val ordering: Ordering[Any] =
     TypeUtils.getInterpretedOrdering(et)
 
+  @transient protected lazy val normalizedElement: Any => Any =
+    if (NormalizeFloatingNumbers.needNormalize(et)) {
+      val ref = BoundReference(0, et, nullable = true)
+      val normalizer = NormalizeFloatingNumbers.normalize(ref)
+      (value: Any) => InternalRow.copyValue(normalizer.eval(InternalRow(value)))
+    } else {
+      identity
+    }
+
   protected def resultArrayElementNullable = dt.asInstanceOf[ArrayType].containsNull
 
   protected def genGetValue(array: String, i: String): String =
@@ -4245,7 +4314,7 @@ case class ArrayDistinct(child: Expression)
             j += 1
           }
           if (!found) {
-            arrayBuffer += array(i)
+            arrayBuffer += normalizedElement(array(i)).asInstanceOf[AnyRef]
           }
         } else {
           // De-duplicate the null values.
@@ -4435,7 +4504,7 @@ case class ArrayUnion(left: Expression, right: Expression) extends ArrayBinaryLi
               throw QueryExecutionErrors.arrayFunctionWithElementsExceedLimitError(
                 prettyName, arrayBuffer.length)
             }
-            arrayBuffer += elem
+            arrayBuffer += normalizedElement(elem)
           }
         }))
         new GenericArrayData(arrayBuffer)
@@ -4649,7 +4718,7 @@ case class ArrayIntersect(left: Expression, right: Expression) extends ArrayBina
               }
             }
             if (found) {
-              arrayBuffer += elem1
+              arrayBuffer += normalizedElement(elem1)
             }
             i += 1
           }
@@ -4771,7 +4840,7 @@ case class ArrayIntersect(left: Expression, right: Expression) extends ArrayBina
 }
 
 /**
- * Returns an array of the elements in the intersect of x and y, without duplicates
+ * Returns an array of the elements in x but not in y, without duplicates
  */
 @ExpressionDescription(
   usage = """
@@ -4869,7 +4938,7 @@ case class ArrayExcept(left: Expression, right: Expression) extends ArrayBinaryL
             }
           }
           if (!found) {
-            arrayBuffer += elem1
+            arrayBuffer += normalizedElement(elem1)
           }
           i += 1
         }
